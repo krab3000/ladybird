@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import uuid
 
 helpers = importlib.import_module("test-webdriver-error-keep-alive")
 webdriver_helpers = importlib.import_module("test-webdriver-delete-session")
@@ -2081,15 +2082,110 @@ def check_network_interception(bidi, context, server, case="all"):
         check_network_terminated_while_blocked(bidi, context, server)
 
 
+DOWNLOAD_EVENTS = ["browsingContext.downloadWillBegin", "browsingContext.downloadEnd"]
+
+
+def check_download_start(bidi, context, url, navigation, filename):
+    started = bidi.event("browsingContext.downloadWillBegin")
+    assert started["context"] == context and started["url"] == url, started
+    assert started["navigation"] == navigation, started
+    assert started["suggestedFilename"] == filename, started
+    assert str(uuid.UUID(started["download"])) == started["download"], started
+    return started
+
+
+def check_download_end(bidi, started, path):
+    ended = bidi.event("browsingContext.downloadEnd")
+    for key in ("download", "context", "navigation", "url"):
+        assert ended[key] == started[key], (started, ended)
+    assert ended["timestamp"] >= started["timestamp"] > 0, (started, ended)
+    if path is None:
+        assert ended["status"] == "canceled" and "filepath" not in ended, ended
+    else:
+        assert ended["status"] == "complete" and ended["filepath"] == path, ended
+
+
+def check_download_behavior(bidi, context, server, downloads):
+    method = "browser.setDownloadBehavior"
+    denied = {"type": "denied"}
+    for params in [
+        {},
+        {"downloadBehavior": False},
+        {"downloadBehavior": {"type": "unknown"}},
+        {"downloadBehavior": {"type": "allowed"}},
+        {"downloadBehavior": {"type": "allowed", "destinationFolder": 1}},
+        {"downloadBehavior": denied, "userContexts": []},
+    ]:
+        result = bidi.response(bidi.send(method, params))
+        assert result["error"] == "invalid argument", result
+
+    folder = os.path.join(downloads, "custom")
+    os.mkdir(folder)
+    allowed = {"type": "allowed", "destinationFolder": folder}
+    subscription = bidi.command("session.subscribe", {"events": DOWNLOAD_EVENTS, "contexts": [context]})["subscription"]
+    ids = set()
+
+    def download(name, directory, saved_name=None):
+        url = f"http://127.0.0.1:{server.server_port}/network-download/{name}"
+        filename = f"bidi-{name}.bin"
+        navigation = bidi.command("browsingContext.navigate", {"context": context, "url": url, "wait": "complete"})
+        started = check_download_start(bidi, context, url, navigation["navigation"], filename)
+        assert started["download"] not in ids, started
+        ids.add(started["download"])
+        path = os.path.join(directory, saved_name or filename) if directory else None
+        check_download_end(bidi, started, path)
+        if path:
+            with open(path, "rb") as file:
+                assert file.read() == server.download_body
+        else:
+            assert not any(os.path.exists(os.path.join(d, filename)) for d in (folder, downloads))
+
+    try:
+        server.release_download.set()
+        assert bidi.command(method, {"downloadBehavior": allowed}) == {}
+        download("allowed", folder)
+        download("allowed", folder, "bidi-allowed (1).bin")
+        bidi.command(method, {"downloadBehavior": denied, "userContexts": ["default"]})
+        result = bidi.response(bidi.send(method, {"downloadBehavior": allowed, "userContexts": ["default", "missing"]}))
+        assert result["error"] == "no such user context", result
+        download("denied", None)
+        bidi.command(method, {"downloadBehavior": None, "userContexts": ["default"]})
+        download("inherited", folder)
+        bidi.command(method, {"downloadBehavior": None})
+        download("reset", downloads)
+
+        # A subscription to just the terminal event still gets a download id.
+        bidi.command("session.unsubscribe", {"subscriptions": [subscription]})
+        subscription = bidi.command("session.subscribe", {"events": ["browsingContext.downloadEnd"]})["subscription"]
+        bidi.command(method, {"downloadBehavior": denied})
+        url = f"http://127.0.0.1:{server.server_port}/network-download/end-only"
+        result = bidi.command("browsingContext.navigate", {"context": context, "url": url, "wait": "complete"})
+        ended = bidi.event("browsingContext.downloadEnd")
+        assert ended["url"] == url and ended["navigation"] == result["navigation"], ended
+        assert ended["status"] == "canceled" and ended["download"] not in ids, ended
+        assert not any(event["method"] == "browsingContext.downloadWillBegin" for event in bidi.events)
+        bidi.command(method, {"downloadBehavior": None})
+    finally:
+        server.release_download.clear()
+        if sys.exc_info()[0] is None:
+            bidi.command("session.unsubscribe", {"subscriptions": [subscription]})
+
+
 def check_network_download_events(bidi, context, server, downloads):
     if sys.platform == "win32":
         print("Skipping download event tests: Windows does not support the temporary download directory override.")
         return
+    check_download_behavior(bidi, context, server, downloads)
     terminal_methods = {"network.responseCompleted", "network.fetchError"}
     subscription = bidi.command(
         "session.subscribe",
         {
-            "events": ["network.beforeRequestSent", "network.responseStarted", *sorted(terminal_methods)],
+            "events": [
+                "network.beforeRequestSent",
+                "network.responseStarted",
+                *sorted(terminal_methods),
+                *DOWNLOAD_EVENTS,
+            ],
             "contexts": [context],
         },
     )["subscription"]
@@ -2129,6 +2225,7 @@ def check_network_download_events(bidi, context, server, downloads):
                 assert isinstance(started["navigation"], str), started
                 assert started["navigation"] == before["navigation"], (before, started)
 
+                download = check_download_start(bidi, context, url, started["navigation"], f"bidi-{kind}.bin")
                 if kind == "split":
                     assert server.range_request_received.wait(10), (
                         "The downloader did not split its range-capable response"
@@ -2142,6 +2239,7 @@ def check_network_download_events(bidi, context, server, downloads):
                     bidi.events
                 )
                 assert not server.release_download.is_set()
+                assert not any(event["method"] == "browsingContext.downloadEnd" for event in bidi.events)
 
                 server.release_download.set()
                 terminal = next_event(terminal_methods)
@@ -2168,6 +2266,7 @@ def check_network_download_events(bidi, context, server, downloads):
                     bidi.events
                 )
                 path = os.path.join(downloads, f"bidi-{kind}.bin")
+                check_download_end(bidi, download, None if kind == "truncated" else path)
                 if kind != "truncated":
                     with open(path, "rb") as downloaded:
                         assert downloaded.read() == expected_body
@@ -2195,7 +2294,7 @@ def check_network_hyperlink_download_events(bidi, context, server, downloads):
     terminal_methods = {"network.responseCompleted", "network.fetchError"}
     subscription = bidi.command(
         "session.subscribe",
-        {"events": ["network.responseStarted", *sorted(terminal_methods)], "contexts": [context]},
+        {"events": ["network.responseStarted", *sorted(terminal_methods), *DOWNLOAD_EVENTS], "contexts": [context]},
     )["subscription"]
 
     def next_event(url, methods):
@@ -2222,6 +2321,8 @@ def check_network_hyperlink_download_events(bidi, context, server, downloads):
         response = params["response"]
         assert response["bodySize"] == len(body), response
         assert response["content"]["size"] == len(body), response
+        begin = check_download_start(bidi, child, url, None, filename)
+        check_download_end(bidi, begin, os.path.join(downloads, filename))
         with open(os.path.join(downloads, filename), "rb") as downloaded:
             assert downloaded.read() == body
 
