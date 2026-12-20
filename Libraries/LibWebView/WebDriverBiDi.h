@@ -95,6 +95,16 @@ public:
         URL::URL url;
     };
 
+    struct DownloadBehavior {
+        bool allowed { true };
+        Optional<String> destination_folder;
+    };
+    struct Download {
+        DownloadBehavior behavior;
+        Function<void(Optional<String> filepath)> end;
+    };
+    Download download_will_begin(Web::HTML::CrossProcessId, NavigationStatus const&, String const& suggested_filename);
+
     // NB: A reload canceled before its history step applies emits no navigation event.
     void reload_did_not_apply(CanonicalTraversable const&, Optional<Utf16String> const& navigation_id);
     void navigation_superseded_reload(CanonicalNavigable const&);
@@ -155,6 +165,7 @@ private:
     void await_a_navigation(CanonicalNavigable&, URL::URL, WaitCondition, CommandResult);
     void await_navigation_completion(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, WaitCondition, CommandResult);
 
+    void browser_set_download_behavior(JsonObject const&, CommandResult);
     void browsing_context_activate(JsonObject const& params, CommandResult);
     void browsing_context_close(JsonObject const& params, CommandResult);
     void browsing_context_create(JsonObject const& params, CommandResult);
@@ -172,6 +183,9 @@ private:
     void route_to_script_target(String const& method, JsonObject const& params, CommandResult);
 
     WebDriverBrowserConnection& m_connection;
+
+    Optional<DownloadBehavior> m_download_behavior;
+    Optional<DownloadBehavior> m_default_user_context_download_behavior;
 
     HashTable<String> m_enabled_events;
     HashMap<String, Optional<Vector<String>>> m_enabled_event_contexts;

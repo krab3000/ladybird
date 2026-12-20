@@ -4019,8 +4019,11 @@ static LexicalPath unique_download_path(ByteString const& downloads_directory, S
 
 ErrorOr<LexicalPath> Application::default_path_for_downloaded_file(ByteString const& file) const
 {
-    auto downloads_directory = Core::StandardPaths::downloads_directory();
+    return download_path_in_directory(Core::StandardPaths::downloads_directory(), file);
+}
 
+ErrorOr<LexicalPath> Application::download_path_in_directory(ByteString const& downloads_directory, ByteString const& file)
+{
     if (!FileSystem::is_directory(downloads_directory)) {
         dbgln("Unable to find download folder, please ensure {} is a directory or use the XDG_DOWNLOAD_DIR environment variable to set a new download directory", downloads_directory);
         return Error::from_errno(ENOENT);

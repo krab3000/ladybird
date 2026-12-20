@@ -382,6 +382,78 @@ JsonObject WebDriverBiDi::get_the_navigable_info(CanonicalNavigable const& navig
     return navigable_info;
 }
 
+// https://w3c.github.io/webdriver-bidi/#command-browser-setDownloadBehavior
+void WebDriverBiDi::browser_set_download_behavior(JsonObject const& params, CommandResult on_complete)
+{
+    auto value = params.get("downloadBehavior"sv);
+    if (!value.has_value() || (!value->is_null() && !value->is_object()))
+        return on_complete(invalid_argument("Expected a download behavior or null"sv));
+
+    Optional<DownloadBehavior> behavior;
+    if (value->is_object()) {
+        auto const& object = value->as_object();
+        auto type = TRY_OR_COMPLETE(get_string(object, "type"sv));
+        if (type == "allowed"sv) {
+            auto folder = TRY_OR_COMPLETE(get_string(object, "destinationFolder"sv));
+            if (folder.bytes_as_string_view().contains('\0'))
+                return on_complete(invalid_argument("Invalid destination folder"sv));
+            behavior = DownloadBehavior { .destination_folder = move(folder) };
+        } else if (type == "denied"sv) {
+            behavior = DownloadBehavior { .allowed = false, .destination_folder = {} };
+        } else {
+            return on_complete(invalid_argument("Unknown download behavior"sv));
+        }
+    }
+
+    auto user_contexts = TRY_OR_COMPLETE(get_optional_non_empty_list_of_strings(params, "userContexts"sv));
+    if (user_contexts.has_value()) {
+        for (auto const& id : *user_contexts) {
+            if (id != DEFAULT_USER_CONTEXT_ID)
+                return on_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchUserContext, "User context not found"sv));
+        }
+        m_default_user_context_download_behavior = move(behavior);
+    } else {
+        m_download_behavior = move(behavior);
+    }
+    on_complete(JsonValue {});
+}
+
+// https://w3c.github.io/webdriver-bidi/#event-browsingContext-downloadWillBegin
+WebDriverBiDi::Download WebDriverBiDi::download_will_begin(Web::HTML::CrossProcessId id, NavigationStatus const& status, String const& suggested_filename)
+{
+    Download download { .behavior = m_default_user_context_download_behavior.value_or(m_download_behavior.value_or(DownloadBehavior {})), .end = {} };
+    auto* traversable = CanonicalTraversable::traversable_containing(id);
+    if (!traversable)
+        return download;
+    auto navigable = traversable->find(id);
+    if (!navigable.has_value())
+        return download;
+
+    auto info = get_the_navigation_info(*navigable, status);
+    info.set("download"sv, generate_random_uuid());
+    auto top_level_id = navigable_id(*traversable);
+    if (status.id.has_value())
+        resume("download started"sv, id, *status.id, status);
+    if (is_event_enabled("browsingContext.downloadWillBegin"sv)) {
+        auto params = info;
+        params.set("suggestedFilename"sv, suggested_filename);
+        emit_event("browsingContext.downloadWillBegin"sv, move(params), { top_level_id });
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-downloadEnd
+    // Keep the response's identity even if the frame disappears or subscriptions change during the transfer.
+    download.end = [weak_this = make_weak_ptr(), info = move(info), top_level_id](Optional<String> filepath) mutable {
+        if (!weak_this || !weak_this->is_event_enabled("browsingContext.downloadEnd"sv))
+            return;
+        info.set("timestamp"sv, UnixDateTime::now().milliseconds_since_epoch());
+        info.set("status"sv, filepath.has_value() ? "complete"sv : "canceled"sv);
+        if (filepath.has_value())
+            info.set("filepath"sv, filepath.release_value());
+        weak_this->emit_event("browsingContext.downloadEnd"sv, move(info), { top_level_id });
+    };
+    return download;
+}
+
 // https://w3c.github.io/webdriver-bidi/#get-the-navigation-info
 JsonObject WebDriverBiDi::get_the_navigation_info(CanonicalNavigable const& navigable, NavigationStatus const& navigation_status) const
 {
@@ -1144,6 +1216,8 @@ void WebDriverBiDi::run_command(u64 command_id, String const& method, JsonValue 
         return;
     }
 
+    if (method == "browser.setDownloadBehavior"sv)
+        return browser_set_download_behavior(params, move(on_complete));
     if (method == "browsingContext.activate"sv)
         return browsing_context_activate(params, move(on_complete));
     if (method == "browsingContext.close"sv)

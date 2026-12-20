@@ -490,6 +490,7 @@ public:
 
     virtual bool should_capture_web_content_output() const { return false; }
 
+    static ErrorOr<LexicalPath> download_path_in_directory(ByteString const& directory, ByteString const& file);
     virtual ErrorOr<LexicalPath> default_path_for_downloaded_file(ByteString const& file) const;
     NonnullRefPtr<Core::Promise<LexicalPath>> path_for_downloaded_file(ByteString const& file) const;
 
