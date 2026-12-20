@@ -508,10 +508,11 @@ impl Navigator {
 
     /// https://w3c.github.io/webdriver/#dom-navigatorautomationinformation-webdriver
     pub(crate) fn webdriver(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
-        // Returns true if webdriver-active flag is set, false otherwise.
+        // AD-HOC: Always return false, whether or not a WebDriver session controls the page, so that pages cannot
+        // detect automation by reading the webdriver-active flag.
 
         // NOTE: The NavigatorAutomationInformation interface should not be exposed on WorkerNavigator.
-        Ok(self.window.is_webdriver_active())
+        Ok(false)
     }
 
     /// https://w3c.github.io/gamepad/#dom-navigator-getgamepads

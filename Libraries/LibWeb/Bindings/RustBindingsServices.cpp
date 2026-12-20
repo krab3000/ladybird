@@ -78,7 +78,6 @@ void web_bindings_for_each_active_window(void* ctx, void (*on_window)(void*, HTM
 DOM::Document* web_bindings_window_associated_document(HTML::Window*);
 u64 web_bindings_window_page_id(HTML::Window*);
 bool web_bindings_window_pdf_viewer_supported(HTML::Window*);
-bool web_bindings_window_is_webdriver_active(HTML::Window*);
 MediaCapture::MediaDevices* web_bindings_window_media_devices(HTML::Window*);
 bool web_bindings_window_has_sticky_activation(HTML::Window*);
 bool web_bindings_window_has_transient_activation(HTML::Window*);
@@ -236,11 +235,6 @@ u64 web_bindings_window_page_id(HTML::Window* window)
 bool web_bindings_window_pdf_viewer_supported(HTML::Window* window)
 {
     return window->page().pdf_viewer_supported();
-}
-
-bool web_bindings_window_is_webdriver_active(HTML::Window* window)
-{
-    return window->page().is_webdriver_active();
 }
 
 MediaCapture::MediaDevices* web_bindings_window_media_devices(HTML::Window* window)
