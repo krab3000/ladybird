@@ -38,7 +38,10 @@ public:
     template<typename T>
     T* bind(wl_interface const& interface, u32 version) { return static_cast<T*>(bind_proxy(interface, version)); }
 
-    Optional<int> output_scale(QString const& screen_name);
+    // The scale the compositor gives the output Qt names screen_name. The outputs are bound once, on a registry that
+    // lives as long as the process: the compositor may name any of a client's wl_output objects in a Qt surface's
+    // wl_surface.enter, and one we had destroyed would reach Qt as a null output.
+    static Optional<int> output_scale(QString const& screen_name);
 
     // Waits until the compositor has sent every event for our queue that it sends in response to what we asked so far.
     void roundtrip();

@@ -429,10 +429,7 @@ Optional<QRect> WaylandPageSurface::surface_rect(QWindow const& parent, QPoint l
         return {};
     auto screen_ratio = screen->devicePixelRatio();
     if (screen != m_screen || screen_ratio != m_screen_device_pixel_ratio) {
-        auto registry = WaylandRegistry::create();
-        if (!registry)
-            return {};
-        auto output_scale = registry->output_scale(screen->name());
+        auto output_scale = WaylandRegistry::output_scale(screen->name());
         if (!output_scale.has_value())
             return {};
         m_screen = screen;

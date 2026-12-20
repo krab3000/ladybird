@@ -5,6 +5,8 @@
  */
 
 #include <AK/AllOf.h>
+#include <AK/AnyOf.h>
+#include <AK/NonnullOwnPtr.h>
 #include <UI/Qt/WaylandRegistry.h>
 #include <UI/Qt/WaylandWindow.h>
 
@@ -33,7 +35,7 @@ WaylandRegistry::WaylandRegistry(wl_display* display)
 
     static wl_registry_listener const listener {
         .global = [](void* data, wl_registry*, uint32_t name, char const* interface, uint32_t version) { static_cast<Vector<Global>*>(data)->append({ name, interface, version }); },
-        .global_remove = [](void*, wl_registry*, uint32_t) { },
+        .global_remove = [](void* data, wl_registry*, uint32_t name) { static_cast<Vector<Global>*>(data)->remove_all_matching([&](auto const& global) { return global.name == name; }); },
     };
     wl_registry_add_listener(m_registry, &listener, &m_globals);
     roundtrip();
@@ -58,7 +60,10 @@ void* WaylandRegistry::bind_proxy(wl_interface const& interface, u32 version)
 Optional<int> WaylandRegistry::output_scale(QString const& screen_name)
 {
     struct Output {
-        wl_output* proxy;
+        AK_ALLOC_WITH_KMALLOC;
+
+        u32 global_name { 0 };
+        wl_output* proxy { nullptr };
         QString name;
         int scale { 1 };
     };
@@ -71,29 +76,46 @@ Optional<int> WaylandRegistry::output_scale(QString const& screen_name)
         .description = [](void*, wl_output*, char const*) { },
     };
 
-    Vector<Output> outputs;
-    for (auto const& global : m_globals) {
+    // NB: Never destroyed, so its queue outlives the outputs bound on it.
+    static WaylandRegistry* registry = create().leak_ptr();
+    static Vector<NonnullOwnPtr<Output>> outputs;
+    if (!registry)
+        return {};
+
+    // Brings the list of globals up to date, then follows it: an output the compositor removed is let go of, and a
+    // new one bound.
+    registry->roundtrip();
+    outputs.remove_all_matching([&](auto const& output) {
+        if (any_of(registry->m_globals, [&](auto const& global) { return global.name == output->global_name; }))
+            return false;
+        if (wl_output_get_version(output->proxy) >= WL_OUTPUT_RELEASE_SINCE_VERSION)
+            wl_output_release(output->proxy);
+        else
+            wl_output_destroy(output->proxy);
+        return true;
+    });
+    bool bound_any = false;
+    for (auto const& global : registry->m_globals) {
         if (global.interface != wl_output_interface.name)
             continue;
-        auto* proxy = wl_registry_bind(m_registry, global.name, &wl_output_interface, min(global.version, 4u));
-        outputs.append({ static_cast<wl_output*>(proxy), {} });
+        if (any_of(outputs, [&](auto const& output) { return output->global_name == global.name; }))
+            continue;
+        auto output = make<Output>();
+        output->global_name = global.name;
+        output->proxy = static_cast<wl_output*>(wl_registry_bind(registry->m_registry, global.name, &wl_output_interface, min(global.version, 4u)));
+        wl_output_add_listener(output->proxy, &listener, output.ptr());
+        outputs.append(move(output));
+        bound_any = true;
     }
-    for (auto& output : outputs)
-        wl_output_add_listener(output.proxy, &listener, &output);
-    roundtrip();
-    for (auto& output : outputs) {
-        if (wl_output_get_version(output.proxy) >= WL_OUTPUT_RELEASE_SINCE_VERSION)
-            wl_output_release(output.proxy);
-        else
-            wl_output_destroy(output.proxy);
-    }
+    if (bound_any)
+        registry->roundtrip();
 
     for (auto const& output : outputs) {
-        if (!output.name.isEmpty() && output.name == screen_name)
-            return output.scale;
+        if (!output->name.isEmpty() && output->name == screen_name)
+            return output->scale;
     }
-    if (!outputs.is_empty() && all_of(outputs, [&](auto const& output) { return output.scale == outputs.first().scale; }))
-        return outputs.first().scale;
+    if (!outputs.is_empty() && all_of(outputs, [&](auto const& output) { return output->scale == outputs.first()->scale; }))
+        return outputs.first()->scale;
     return {};
 }
 
