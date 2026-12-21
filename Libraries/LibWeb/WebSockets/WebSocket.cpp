@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Array.h>
 #include <LibFetch/ContentSecurityPolicy/FetchIntegration.h>
 #include <LibFetch/Fetch/Fetching/RequestHeaders.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
@@ -23,11 +24,15 @@
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
+#include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
+#include <LibWeb/Fetch/Infrastructure/FetchController.h>
+#include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
+#include <LibWeb/WebDriver/BiDi/Network.h>
 #include <LibWebCommon/HTML/PolicyContainers.h>
 #include <LibWebSocket/WebSocket.h>
 
@@ -65,9 +70,19 @@ private:
     virtual void finalize() override;
 
     ErrorOr<void> establish_web_socket_connection(URL::URL const& url_record, Vector<Utf16String> const& protocols, HTML::EnvironmentSettingsObject& client);
+    ErrorOr<void> fetch_opening_handshake(NonnullRefPtr<Fetch::Infrastructure::Request> const&, Vector<Utf16String> const& protocols, HTML::EnvironmentSettingsObject& client, NonnullRefPtr<LoaderConfigSnapshot const> const&);
+    ErrorOr<void> connect_after_known_hsts_host_lookup(NonnullRefPtr<Fetch::Infrastructure::Request> const&, Vector<Utf16String> const& protocols, HTML::EnvironmentSettingsObject& client, NonnullRefPtr<LoaderConfigSnapshot const> const&);
     ErrorOr<void> connect(NonnullRefPtr<Fetch::Infrastructure::Request> const&, Vector<Utf16String> const& protocols, HTML::EnvironmentSettingsObject& client, NonnullRefPtr<LoaderConfigSnapshot const> const&);
 
     GC::Ref<GC::Cell> m_web_socket;
+    // The fetch of the opening handshake's request, while it runs, and what connecting takes after it.
+    GC::Ptr<Fetch::Infrastructure::FetchController> m_handshake_fetch;
+    struct Handshake {
+        NonnullRefPtr<Fetch::Infrastructure::Request> request;
+        Vector<Utf16String> protocols;
+        NonnullRefPtr<LoaderConfigSnapshot const> loader_config;
+    };
+    Optional<Handshake> m_handshake;
     RefPtr<Requests::WebSocket> m_websocket;
     bool m_close_requested { false };
 };
@@ -153,6 +168,7 @@ void WebSocketConnection::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(m_web_socket);
+    visitor.visit(m_handshake_fetch);
 }
 
 // https://html.spec.whatwg.org/multipage/server-sent-events.html#garbage-collection
@@ -212,6 +228,14 @@ ErrorOr<void> WebSocketConnection::establish_web_socket_connection(URL::URL cons
 
     request->set_policy_container(client.policy_container()->clone());
     request->set_client_snapshot(Fetch::Fetching::snapshot_client_context(client));
+
+    // AD-HOC: While a WebDriver BiDi session observes the network, the request goes through fetch, which runs the
+    //         blocking checks, the HSTS upgrade and the WebDriver BiDi network steps, so the session sees the opening
+    //         handshake and may block it as any other request. Fetch stops where it would obtain the WebSocket
+    //         connection, and the connection is made here.
+    if (WebDriver::BiDi::network_events_enabled())
+        return fetch_opening_handshake(request, protocols, client, loader_config);
+
     auto report_violation = ContentSecurityPolicy::violation_reporter_for_request(client, request);
     ContentSecurityPolicy::report_content_security_policy_violations_for_request(request, report_violation);
     UpgradeInsecureRequests::upgrade_request_to_a_potentially_trustworthy_url_if_appropriate(request);
@@ -221,6 +245,47 @@ ErrorOr<void> WebSocketConnection::establish_web_socket_connection(URL::URL cons
         return Error::from_string_literal("WebSocket connection was blocked");
     }
 
+    return connect_after_known_hsts_host_lookup(request, protocols, client, loader_config);
+}
+
+ErrorOr<void> WebSocketConnection::fetch_opening_handshake(NonnullRefPtr<Fetch::Infrastructure::Request> const& request, Vector<Utf16String> const& protocols, HTML::EnvironmentSettingsObject& client, NonnullRefPtr<LoaderConfigSnapshot const> const& loader_config)
+{
+    Fetch::Infrastructure::FetchAlgorithms::Input input { Fetch::Engine::BodyIntent::DrainAndDiscard };
+    m_handshake = Handshake { request, protocols, loader_config };
+    input.process_response = GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *this }, GC::Ref { client }), [](auto& connection, auto& client, GC::Ref<Fetch::Infrastructure::ResponseView> response) {
+        connection->m_handshake_fetch = nullptr;
+        auto handshake = connection->m_handshake.release_value();
+        // A request the session failed, or that the blocking checks blocked, is a network error: no connection.
+        if (response->is_network_error()) {
+            connection->fail_to_connect();
+            return;
+        }
+        // The request as fetch would send it: its URL and the headers a WebDriver BiDi session gave it, but those that
+        // fetch generates, which the connection makes its own.
+        auto const& sent = *response->record()->unsafe_response();
+        if (auto const& url = sent.websocket_request_url(); url.has_value())
+            handshake.request->set_url(*url);
+        if (auto const& headers = sent.websocket_request_headers()) {
+            static constexpr Array generated { "Content-Length"sv, "Accept-Encoding"sv, "Referer"sv, "Origin"sv, "User-Agent"sv };
+            auto list = HTTP::HeaderList::create();
+            for (auto const& header : headers->headers()) {
+                if (header.name.starts_with("Sec-Fetch-"sv, CaseSensitivity::CaseInsensitive)
+                    || any_of(generated, [&](auto name) { return header.name.equals_ignoring_ascii_case(name); }))
+                    continue;
+                list->append(header);
+            }
+            handshake.request->set_header_list(move(list));
+        }
+        // NB: Fetch upgraded its own copy of the request, if it did, so the HSTS upgrade is looked up again here.
+        if (connection->connect_after_known_hsts_host_lookup(handshake.request, handshake.protocols, *client, handshake.loader_config).is_error())
+            connection->fail_to_connect();
+    });
+    m_handshake_fetch = Fetch::Fetching::fetch(client, *request, Fetch::Infrastructure::FetchAlgorithms::create(move(input)));
+    return {};
+}
+
+ErrorOr<void> WebSocketConnection::connect_after_known_hsts_host_lookup(NonnullRefPtr<Fetch::Infrastructure::Request> const& request, Vector<Utf16String> const& protocols, HTML::EnvironmentSettingsObject& client, NonnullRefPtr<LoaderConfigSnapshot const> const& loader_config)
+{
     auto host = Fetch::Fetching::host_to_match_against_known_hsts_hosts(*request);
     if (!host.has_value())
         return connect(request, protocols, client, loader_config);

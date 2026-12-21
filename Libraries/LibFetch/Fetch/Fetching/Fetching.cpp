@@ -2680,6 +2680,19 @@ NonnullRefPtr<PendingResponse> nonstandard_resource_loader_file_or_http_network_
     auto* engine_record = fetch_params.engine_record();
     VERIFY(engine_record);
 
+    // 6. If httpRequest's mode is "websocket", then obtain a WebSocket connection.
+    // AD-HOC: WebSocket makes the connection itself once fetch has taken the opening handshake's request through
+    //         its checks and the WebDriver BiDi network steps (see Libraries/LibWeb/WebSockets/WebSocket.cpp), so
+    //         fetch answers with the handshake's status and opens nothing.
+    if (request->mode() == Infrastructure::Request::Mode::WebSocket) {
+        auto response = Infrastructure::Response::create();
+        response->set_status(101);
+        response->set_status_message("Switching Protocols"sv);
+        response->set_url_list(request->url_list());
+        response->set_websocket_request(HTTP::HeaderList::create(request->header_list()->headers()), request->current_url());
+        return PendingResponse::create(fetch_params, response);
+    }
+
     auto load_request_headers = request->header_list();
     if (g_disk_cache_enabled_for_navigations_for_testing && request->mode() == Infrastructure::Request::Mode::Navigate) {
         load_request_headers = HTTP::HeaderList::create(request->header_list()->headers());

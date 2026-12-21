@@ -234,6 +234,20 @@ private:
 public:
     [[nodiscard]] ByteString const& method() const { return m_method; }
     void set_method(ByteString method) { m_method = move(method); }
+
+    // AD-HOC: The opening handshake's request of a WebSocket as fetch would send it, the WebDriver BiDi network steps'
+    //         changes included: WebSocket connects with it (see Libraries/LibWeb/WebSockets/WebSocket.cpp).
+    [[nodiscard]] RefPtr<HTTP::HeaderList> const& websocket_request_headers() const { return m_websocket_request_headers; }
+    [[nodiscard]] Optional<URL::URL> const& websocket_request_url() const { return m_websocket_request_url; }
+    void set_websocket_request(NonnullRefPtr<HTTP::HeaderList> headers, URL::URL url)
+    {
+        m_websocket_request_headers = move(headers);
+        m_websocket_request_url = move(url);
+    }
+
+private:
+    RefPtr<HTTP::HeaderList> m_websocket_request_headers;
+    Optional<URL::URL> m_websocket_request_url;
 };
 
 // https://fetch.spec.whatwg.org/#concept-filtered-response
